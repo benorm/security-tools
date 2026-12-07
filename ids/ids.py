@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """ids - 네트워크 스캔 탐지기
 
-출발지 IP별로 시간 창 안에서 건드린 서로 다른 대상 수를 규칙마다 따로 세어 경보한다.
+[스캔 탐지] 출발지 IP별로 시간 창 안에서 건드린 서로 다른 대상 수를 규칙마다 따로 세어 경보한다.
   - TCP SYN·UDP: 대상 = 목적지 포트 (포트 스캔)
   - ARP 요청:    대상 = 물어본 IP   (호스트 스윕)
 창은 두 가지를 동시에 쓴다.
   - 빠른 스캔: 짧은 창(기본 10초 / 15개)
   - 저속 스캔: 긴 창(기본 60초 / 20개). 빠른 스캔 경보가 난 출발지는 긴 창 동안 생략
+[점수제 탐지] 신호마다 점수를 매겨 출발지별 점수 창(기본 60초) 안의 합이 기준(기본 10점)
+이상이면 경보한다 (OWASP CRS의 anomaly scoring 방식).
+  - recon: 스캔 경보를 받은 출발지가 점수 창 안에 HTTP 요청 (정찰 → 탐색) 10점
 --log를 주면 경보를 JSON Lines(한 줄 = 경보 하나)로도 기록한다.
 """
 import argparse
@@ -20,7 +23,12 @@ from scapy.all import ARP, IP, TCP, UDP, sniff
 
 # SYN만 켜지고 ACK는 꺼진 패킷 = 연결 시작 요청 (SYN-ACK 응답은 제외)
 SYN_ONLY = "tcp[tcpflags] & (tcp-syn|tcp-ack) == tcp-syn"
-DEFAULT_FILTER = f"({SYN_ONLY}) or udp or arp"
+# TCP 데이터 앞 4바이트. tcp[12]의 위쪽 4비트 = TCP 헤더 길이(4바이트 단위)라
+# (tcp[12] & 0xf0) >> 2 = 헤더 길이(바이트) = 데이터가 시작하는 위치
+TCP_DATA_HEAD = "tcp[((tcp[12:1] & 0xf0) >> 2):4]"
+HTTP_METHODS = (b"GET ", b"HEAD", b"POST", b"PUT ", b"DELE", b"OPTI")  # 요청 첫 4바이트
+HTTP_REQUEST = " or ".join(f"{TCP_DATA_HEAD} = 0x{m.hex()}" for m in HTTP_METHODS)
+DEFAULT_FILTER = f"({SYN_ONLY}) or ({HTTP_REQUEST}) or udp or arp"
 
 # 탐지 규칙. Snort·Suricata 관례상 signature_id 1000000 이상은 사용자 정의 규칙
 # target: 로그의 scan 필드에서 대상 목록을 담을 이름
@@ -31,6 +39,12 @@ RULES = {
             "sid": {"fast": 1000002, "slow": 1000005}},
     "ARP": {"name": "ARP 스윕", "category": "host-sweep", "target": "hosts",
             "sid": {"fast": 1000003, "slow": 1000006}},
+}
+# 점수제 규칙: 신호 점수의 합으로 판단하는 경보
+SCORE_RULE = {"name": "정찰 후 HTTP 탐색", "category": "web-probe", "sid": 1000007}
+SIGNALS = {
+    # 공격은 스캔(정찰) → 찾은 서비스에 요청(탐색) 순서. 혼자서 경보 기준에 닿는 강한 신호
+    "recon": {"desc": "스캔 경보 후 HTTP 요청", "points": 10},
 }
 SPEEDS = ("fast", "slow")  # 빠른 규칙을 먼저 검사해야 저속 생략 판단이 가능
 
@@ -49,6 +63,11 @@ def positive_float(value):
     if number <= 0:
         raise argparse.ArgumentTypeError(f"0보다 커야 합니다: {value}")
     return number
+
+
+def iso_time(t):
+    """캡처 시각을 로그용 ISO 8601(시간대 포함) 문자열로"""
+    return datetime.fromtimestamp(t).astimezone().isoformat(timespec="milliseconds")
 
 
 def fmt_time(t):
@@ -91,11 +110,36 @@ class ScanDetector:
         return targets
 
 
+class ScoreBoard:
+    """출발지별 시간 창 안에 쌓인 신호 점수의 합으로 판단 (ScanDetector와 같은 틀)"""
+
+    def __init__(self, window, threshold):
+        self.window = window
+        self.threshold = threshold
+        self.history = defaultdict(deque)  # 출발지 → deque[(시각, 신호, 점수, 내용)]
+        self.alerted = {}                  # 출발지 → 마지막 경보 시각
+
+    def add(self, src, signal, detail, now):
+        """신호 하나를 점수에 더하고, 경보 조건을 넘으면 창 안의 신호 목록을 돌려준다"""
+        events = self.history[src]
+        events.append((now, signal, SIGNALS[signal]["points"], detail))
+        while now - events[0][0] > self.window:  # 창 밖으로 나간 신호 제거
+            events.popleft()
+
+        total = sum(points for _, _, points, _ in events)
+        if total < self.threshold:
+            return None
+        if now - self.alerted.get(src, float("-inf")) < self.window:
+            return None  # 같은 출발지는 window초에 한 번만 경보
+        self.alerted[src] = now
+        return list(events)
+
+
 def build_alert(now, proto, speed, src, dst, targets, window):
     """경보 하나를 Suricata eve.json과 비슷한 필드 구조의 dict로"""
     rule = RULES[proto]
     alert = {
-        "timestamp": datetime.fromtimestamp(now).astimezone().isoformat(timespec="milliseconds"),
+        "timestamp": iso_time(now),
         "event_type": "alert",
         "src_ip": src,
     }
@@ -111,8 +155,27 @@ def build_alert(now, proto, speed, src, dst, targets, window):
     return alert
 
 
+def build_score_alert(now, src, dst, events, window, threshold):
+    """점수제 경보를 build_alert와 같은 틀의 dict로. 경보에 쓰인 신호를 모두 남김"""
+    return {
+        "timestamp": iso_time(now),
+        "event_type": "alert",
+        "src_ip": src,
+        "dest_ip": dst,
+        "proto": "TCP",
+        "app_proto": "http",
+        "alert": {"signature_id": SCORE_RULE["sid"], "signature": f"{SCORE_RULE['name']} 의심",
+                  "category": SCORE_RULE["category"]},
+        "score": {"window": window, "threshold": threshold,
+                  "total": sum(points for _, _, points, _ in events),
+                  "signals": [{"time": iso_time(t), "signal": signal, "points": points,
+                               "detail": detail} for t, signal, points, detail in events]},
+    }
+
+
 def classify(pkt):
-    """패킷을 (규칙, 출발지, 목적지, 대상, 출력용 설명)으로. 탐지 대상이 아니면 None"""
+    """패킷을 (규칙, 출발지, 목적지, 대상, 출력용 설명)으로. 탐지 대상이 아니면 None
+    HTTP 요청은 규칙 자리에 "HTTP", 대상 자리에 "포트 요청줄"이 들어감"""
     if ARP in pkt:
         arp = pkt[ARP]
         # 요청만 셈. 출발지 0.0.0.0(DHCP 중복 확인 probe)·자기 IP 알림(gratuitous)은 스윕이 아님
@@ -121,13 +184,19 @@ def classify(pkt):
         return "ARP", arp.psrc, None, arp.pdst, f"ARP who-has {arp.pdst} tell {arp.psrc}"
     if IP not in pkt:
         return None
+    src, dst = pkt[IP].src, pkt[IP].dst
     if TCP in pkt:
         proto, l4, kind = "TCP", pkt[TCP], "SYN"
+        payload = bytes(l4.payload)
+        if payload[:4] in HTTP_METHODS:
+            # 요청 첫 줄(예: GET / HTTP/1.1)만. latin-1은 어떤 바이트도 깨지지 않고 문자로 바뀜
+            line = payload.split(b"\r\n", 1)[0][:80].decode("latin-1")
+            return ("HTTP", src, dst, f":{l4.dport} {line}",
+                    f"HTTP {src}:{l4.sport} > {dst}:{l4.dport} \"{line}\"")
     elif UDP in pkt:
         proto, l4, kind = "UDP", pkt[UDP], "UDP"
     else:
         return None
-    src, dst = pkt[IP].src, pkt[IP].dst
     return proto, src, dst, l4.dport, f"{kind} {src}:{l4.sport} > {dst}:{l4.dport}"
 
 
@@ -136,7 +205,7 @@ def main():
     parser.add_argument("-i", "--iface", required=True,
                         help="감시할 인터페이스")
     parser.add_argument("-f", "--filter", default=DEFAULT_FILTER,
-                        help="BPF 캡처 필터 (기본: TCP SYN + UDP + ARP)")
+                        help="BPF 캡처 필터 (기본: TCP SYN + HTTP 요청 + UDP + ARP)")
     parser.add_argument("-w", "--window", type=positive_float, default=10.0,
                         help="빠른 스캔 시간 창, 초 (기본: %(default)s)")
     parser.add_argument("-T", "--threshold", type=positive_int, default=15,
@@ -145,10 +214,15 @@ def main():
                         help="저속 스캔 시간 창, 초 (기본: %(default)s)")
     parser.add_argument("--slow-threshold", type=positive_int, default=20,
                         help="저속 스캔: 창 안의 서로 다른 대상 수 기준 (기본: %(default)s)")
+    parser.add_argument("--score-window", type=positive_float, default=60.0,
+                        help="점수제: 점수를 모으는 시간 창, 초. 스캔 경보와 HTTP 요청을 "
+                             "잇는 시간이기도 함 (기본: %(default)s)")
+    parser.add_argument("--score-threshold", type=positive_int, default=10,
+                        help="점수제: 창 안의 점수 합 경보 기준 (기본: %(default)s)")
     parser.add_argument("-l", "--log",
                         help="경보를 JSON Lines로 덧붙여 기록할 파일")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="탐지 대상 패킷(TCP SYN·UDP·ARP 요청)을 모두 출력")
+                        help="탐지 대상 패킷(TCP SYN·HTTP 요청·UDP·ARP 요청)을 모두 출력")
     args = parser.parse_args()
 
     log_file = None
@@ -164,6 +238,12 @@ def main():
     # 규칙 × 속도마다 따로 셈: TCP 22와 UDP 22는 다른 포트, ARP는 포트가 아니라 IP를 셈
     detectors = {(proto, speed): ScanDetector(*windows[speed])
                  for proto in RULES for speed in SPEEDS}
+    scoreboard = ScoreBoard(args.score_window, args.score_threshold)
+    last_scan = {}  # 출발지 → 마지막 스캔 경보 시각 (recon 신호의 근거)
+
+    def write_log(alert):
+        if log_file:
+            log_file.write(json.dumps(alert, ensure_ascii=False) + "\n")
 
     def report(now, proto, speed, src, dst, targets):
         window = windows[speed][0]
@@ -172,9 +252,24 @@ def main():
         unit = "포트" if RULES[proto]["target"] == "ports" else "IP"
         print(f"[!] {fmt_time(now)} {signature(proto, speed)}: {src} → "
               f"{window:g}초 안에 {unit} {len(targets)}개 ({sample})")
-        if log_file:
-            alert = build_alert(now, proto, speed, src, dst, targets, window)
-            log_file.write(json.dumps(alert, ensure_ascii=False) + "\n")
+        write_log(build_alert(now, proto, speed, src, dst, targets, window))
+        last_scan[src] = now
+
+    def report_score(now, src, dst, events):
+        total = sum(points for _, _, points, _ in events)
+        signals = ", ".join(f"{SIGNALS[s]['desc']} {d} +{p}" for _, s, p, d in events)
+        print(f"[!] {fmt_time(now)} {SCORE_RULE['name']} 의심: {src} → "
+              f"{args.score_window:g}초 안에 {total}점/기준 {args.score_threshold}점 ({signals})")
+        write_log(build_score_alert(now, src, dst, events,
+                                    args.score_window, args.score_threshold))
+
+    def check_http(now, src, dst, request):
+        # recon 신호: 이 출발지가 점수 창 안에 스캔 경보를 받았을 때만 점수를 더함
+        if now - last_scan.get(src, float("-inf")) > args.score_window:
+            return
+        events = scoreboard.add(src, "recon", request, now)
+        if events:
+            report_score(now, src, dst, events)
 
     def handle(pkt):
         result = classify(pkt)
@@ -184,6 +279,9 @@ def main():
         now = float(pkt.time)
         if args.verbose:
             print(f"{fmt_time(now)} {desc}")
+        if proto == "HTTP":
+            check_http(now, src, dst, target)
+            return
 
         for speed in SPEEDS:
             targets = detectors[proto, speed].check(src, target, now)
@@ -197,7 +295,8 @@ def main():
             report(now, proto, speed, src, dst, targets)
 
     print(f"[*] {args.iface} 감시 시작 (빠른 스캔 {args.window:g}초/{args.threshold}개, "
-          f"저속 스캔 {args.slow_window:g}초/{args.slow_threshold}개"
+          f"저속 스캔 {args.slow_window:g}초/{args.slow_threshold}개, "
+          f"점수제 {args.score_window:g}초/{args.score_threshold}점"
           f"{', 로그 ' + args.log if args.log else ''}), Ctrl+C로 종료")
     try:
         sniff(iface=args.iface, filter=args.filter, store=False, prn=handle)

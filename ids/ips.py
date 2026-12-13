@@ -13,6 +13,9 @@ INPUT(호스트로 오는 패킷)과 DOCKER-USER(컨테이너로 가는 패킷) 
   - 시작: 체인이 남아 있으면(지난번 비정상 종료) 비우고 재사용, 없으면 생성
   - 종료(Ctrl+C·kill·터미널 닫기): 점프 삭제 → 비우기 → 체인 삭제
   - 확인: sudo iptables -S | grep IPS-BLOCK  (아무것도 없으면 깨끗함)
+
+Author: Benorm
+License: GPL v2 (저장소 정책)
 """
 import argparse
 import ipaddress

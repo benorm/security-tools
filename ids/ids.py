@@ -13,6 +13,9 @@
   - scanner_path: 스캐너가 찾는 경로(.env, .git/ 등) 요청 5점. 같은 경로는 창 안에 한 번만
   - client_error: 서버가 4xx(404 등 실패)로 응답 1점. 매번 누적
 --log를 주면 경보를 JSON Lines(한 줄 = 경보 하나)로도 기록한다.
+
+Author: Benorm
+License: GPL v2 (Scapy 의존성에 따름)
 """
 import argparse
 import ipaddress

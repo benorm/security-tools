@@ -29,3 +29,6 @@ Thumbs.db
 *.log
 results/
 output/
+
+# ips.py 허용 목록 (실제 환경 IP)
+allowlist.txt

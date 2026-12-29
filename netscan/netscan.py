@@ -8,6 +8,9 @@
     python3 netscan.py -n 192.168.0.5 -Pn --udp -u 1-100
 
 ICMP·ARP 발견은 raw 소켓을 쓰므로 root가 필요하고, 포트 스캔은 커널 소켓을 쓰므로 필요 없다.
+
+Author: Benorm
+License: GPL v2 (Scapy 의존성에 따름)
 """
 
 import logging

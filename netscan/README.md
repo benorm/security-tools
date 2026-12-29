@@ -217,6 +217,32 @@ MySQL 배너가 `J8.0.46K...`처럼 깨져 보였던 이유도 구조로 설명�
 
 ---
 
+## 검증
+
+기능마다 완성 기준을 먼저 정하고, 실제 환경에서 기준별로 확인했다.
+환경: VMware의 Kali(스캐너) → 같은 host-only 대역의 Ubuntu(대상, 서비스는 Docker 컨테이너),
+macOS 호스트(은폐 모드), VMware DHCP 서비스.
+확인 도구: tcpdump, Wireshark, 대상의 `ss -lunp`·`ip neigh`, 파이썬 UDP 에코 서버.
+
+| 기능 | 확인한 것 | 결과 |
+|---|---|---|
+| ARP 발견 | /24 대역, `-i` 지정 / 생략 | 3대, 2.1초 / 1대 + 다른 링크의 MAC (ARP flux, tcpdump로 확인) |
+| ICMP 발견 | 같은 /24 대역 | 18.4초 (Scapy가 ARP를 먼저 보내 대기가 겹침) |
+| TCP 스캔 | 대상 22·80·3306·8080 | 80·3306·8080 OPEN / 22 CLOSED, `-Pn`이면 sudo 없이 같은 결과 |
+| `-Pn` | 없는 IP / macOS 호스트 | FILTERED / 22·80·445 FILTERED, 5000·7000 OPEN (ICMP 발견만 했다면 놓침) |
+| UDP OPEN 판정 | 9999 에코 서버 | 9999만 OPEN, 9998·10000 CLOSED |
+| UDP 정확도 | 닫힌 포트 1-30, `--udp-delay 0` / `1` | CLOSED 8 / **30** (2회 반복 동일) |
+| UDP 기본 포트 | 기본 11포트 | CLOSED 10 / OPEN\|FILTERED 1(5353), 대상 `ss -lunp`의 리슨 포트와 일치 |
+| 서비스 식별 | 대상 80·8080·3306, macOS 5000·7000 | `nginx/1.31.1`, `Apache/2.4.67 (Debian)`, `MySQL 8.0.46`, `AirTunes/980.77.5` |
+| 입력 검증 | 예전 대상 형식(`x.x.x.`), `-Pn` + `--arp`, 포트 스캔 방식 없는 `-Pn` | 스캔 전에 거절 |
+
+테스트 중 바뀐 것: 처음 UDP 스캔은 기본 11포트 중 CLOSED가 6개뿐이었고, 작업자를 1개로
+줄여도 닫힌 포트 30개 중 22개만 CLOSED였다(136초). 원인이 작업자 수가 아니라 한 호스트로
+보내는 간격(ICMP rate limit)임을 확인하고 `--udp-delay`를 넣었다. 또 8080은 Tomcat으로
+예상했지만 `Server` 헤더로 Apache임이 드러났다.
+
+---
+
 ## 한계 및 향후 개선
 
 - **UDP 프로토콜별 프로브가 적음**: DNS(53)·NTP(123)만 서비스가 이해하는 데이터를 보낸다.

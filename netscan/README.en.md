@@ -221,6 +221,32 @@ garbage after the version is the authentication salt.
 
 ---
 
+## Verification
+
+For each feature, completion criteria were defined first, then checked one by one in a real
+environment. Environment: Kali (scanner) on VMware → on the same host-only subnet, Ubuntu
+(target, services in Docker containers), the macOS host (stealth mode) and the VMware DHCP service.
+Checking tools: tcpdump, Wireshark, `ss -lunp` and `ip neigh` on the target, a Python UDP echo server.
+
+| Feature | Checked | Result |
+|---|---|---|
+| ARP discovery | /24 subnet, with / without `-i` | 3 hosts in 2.1 s / 1 host + a MAC from another link (ARP flux, confirmed with tcpdump) |
+| ICMP discovery | Same /24 subnet | 18.4 s (Scapy sends ARP first, so the waits add up) |
+| TCP scan | Target ports 22, 80, 3306, 8080 | 80, 3306, 8080 OPEN / 22 CLOSED; same result without sudo when using `-Pn` |
+| `-Pn` | Non-existent IP / macOS host | FILTERED / 22, 80, 445 FILTERED, 5000 and 7000 OPEN (missed with ICMP discovery alone) |
+| UDP OPEN verdict | Echo server on 9999 | Only 9999 OPEN, 9998 and 10000 CLOSED |
+| UDP accuracy | Closed ports 1-30, `--udp-delay 0` / `1` | CLOSED 8 / **30** (same on two runs) |
+| Default UDP ports | The 11 default ports | CLOSED 10 / OPEN\|FILTERED 1 (5353), matching the listening ports in the target's `ss -lunp` |
+| Service identification | Target 80, 8080, 3306; macOS 5000, 7000 | `nginx/1.31.1`, `Apache/2.4.67 (Debian)`, `MySQL 8.0.46`, `AirTunes/980.77.5` |
+| Input validation | Old target format (`x.x.x.`), `-Pn` + `--arp`, `-Pn` without a port scan type | Rejected before scanning |
+
+Changed during testing: the first UDP scan found only 6 CLOSED among the 11 default ports, and even
+with a single worker only 22 of 30 closed ports came back CLOSED (136 s). The cause was not the
+number of workers but the interval between probes to one host (the ICMP rate limit), so
+`--udp-delay` was added. Also, port 8080 was expected to be Tomcat, but its `Server` header showed Apache.
+
+---
+
 ## Limitations & Future Work
 
 - **Few protocol-specific UDP probes**: only DNS (53) and NTP (123) send data the
